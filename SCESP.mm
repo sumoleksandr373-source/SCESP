@@ -1,4 +1,4 @@
-// SCESP.mm v5.9 — StandChillow (Unity IL2CPP, iOS arm64), ESP for offline bot matches
+// SCESP.mm v6.0 — StandChillow (Unity IL2CPP, iOS arm64), ESP for offline bot matches
 //
 // Box / skeleton / chams / box fill / health bar, enemies only (teammates optional), settings panel.
 // Tap the small "ESP" plate (top-left) to open/close the settings panel.
@@ -30,6 +30,10 @@
 //   _accuracyAdditiveCurve, _additiveNoAimDispertionCurve, _recoilParameters.relativeDispertionCurve (swapped for AnimationCurve.Constant(0,1,0)).
 //   Originals are saved and put back when the toggle goes off. It only runs while every other character in the scene is a bot
 //   (offline bot match); the moment a non-bot character shows up everything is restored.
+// - instant reload + rapid fire (v6.0, Misc > Weapon): scale the reload timers / fire rate of every live GunParameters (plain _fireRate and the
+//   ObscuredInt _safeFireRate copy, layout validated at runtime). Offline bot matches only, originals are put back when the toggle goes off.
+// - trigger bot (v6.0, Misc > Weapon): pulses the touch ShootButton's own System.Action delegates while the crosshair line is inside a bot's
+//   body (size in metres, optional Physics.Raycast wall check). Offline bot matches only. Press/release order is a guess: "Swap press/release".
 // - hot path uses direct method-pointer calls; drawing is 30 fps, scan about once a second
 //
 // Not compiled or run on a device by me. If something misbehaves, the panel's status line says where.
@@ -295,8 +299,17 @@ struct Settings {
     bool nospread = false;  // zero weapon spread/dispersion data (offline bot matches only)
     bool silent = false;    // silent aim: rewrites the direction of each shot (offline bot matches only)
     float silentFov = 8.0f; // silent aim capture cone, degrees
+    bool allowHook = false; // experimental: let silent aim patch game code (needs jailbreak/TrollStore); off = test mode
     bool stretch = false;   // stretched resolution
     float stretchAspect = 1.3333f;                      // width/height of the render target
+    bool reload = false;    // instant reload: multiply the weapon reload timers (offline bot matches only)
+    float reloadMult = 0.1f;
+    bool rapid = false;     // rapid fire: multiply the weapon fire rate (offline bot matches only)
+    float rapidMult = 2.0f;
+    bool trig = false;      // trigger bot: pulse the game's shoot button while a bot is under the crosshair (offline bot matches only)
+    float trigRad = 0.18f;  // metres around each body-part point
+    bool trigWall = true;   // Physics.Raycast wall check
+    bool trigSwap = false;  // swap which of the two shoot-button delegates counts as press / release
 };
 static Settings g_set;
 static bool g_hookCrashed = false;        // previous launch died after the silent hook was installed -> silent is switched off
@@ -347,7 +360,11 @@ static void saveSettings() {
     [d setBool:g_set.hp forKey:@"scesp_hp"];
     [d setBool:g_set.hdot forKey:@"scesp_hdot"];
     [d setBool:g_set.nospread forKey:@"scesp_nsp"];
-    [d setBool:g_set.silent forKey:@"scesp_silent"]; [d setFloat:g_set.silentFov forKey:@"scesp_silfov"];
+    [d setBool:g_set.reload forKey:@"scesp_rld"];   [d setFloat:g_set.reloadMult forKey:@"scesp_rldm"];
+    [d setBool:g_set.rapid forKey:@"scesp_rpd"];    [d setFloat:g_set.rapidMult forKey:@"scesp_rpdm"];
+    [d setBool:g_set.trig forKey:@"scesp_trg"];     [d setFloat:g_set.trigRad forKey:@"scesp_trgr"];
+    [d setBool:g_set.trigWall forKey:@"scesp_trgw"]; [d setBool:g_set.trigSwap forKey:@"scesp_trgs"];
+    [d setBool:g_set.silent forKey:@"scesp_silent"]; [d setBool:g_set.allowHook forKey:@"scesp_allowhook"]; [d setFloat:g_set.silentFov forKey:@"scesp_silfov"];
     [d setBool:g_set.bhop forKey:@"scesp_bhop"];
     [d setBool:g_set.bhopCustom forKey:@"scesp_bhcus"];
     [d setFloat:g_set.bhopStep forKey:@"scesp_bhstep"]; [d setFloat:g_set.bhopMax forKey:@"scesp_bhmax"]; [d setFloat:g_set.bhopReset forKey:@"scesp_bhrst"];
@@ -377,6 +394,17 @@ static void loadSettings() {
     g_set.noocc = [d objectForKey:@"scesp_noocc"] ? [d boolForKey:@"scesp_noocc"] : true;
     g_set.hdot = [d objectForKey:@"scesp_hdot"] ? [d boolForKey:@"scesp_hdot"] : true;
     g_set.nospread = [d boolForKey:@"scesp_nsp"];
+    g_set.reload = [d boolForKey:@"scesp_rld"];
+    g_set.reloadMult = [d objectForKey:@"scesp_rldm"] ? [d floatForKey:@"scesp_rldm"] : 0.1f;
+    if (g_set.reloadMult < 0.02f || g_set.reloadMult > 1.0f) g_set.reloadMult = 0.1f;
+    g_set.rapid = [d boolForKey:@"scesp_rpd"];
+    g_set.rapidMult = [d objectForKey:@"scesp_rpdm"] ? [d floatForKey:@"scesp_rpdm"] : 2.0f;
+    if (g_set.rapidMult < 0.25f || g_set.rapidMult > 4.0f) g_set.rapidMult = 2.0f;
+    g_set.trig = [d boolForKey:@"scesp_trg"];
+    g_set.trigRad = [d objectForKey:@"scesp_trgr"] ? [d floatForKey:@"scesp_trgr"] : 0.18f;
+    if (g_set.trigRad < 0.05f || g_set.trigRad > 0.5f) g_set.trigRad = 0.18f;
+    g_set.trigWall = [d objectForKey:@"scesp_trgw"] ? [d boolForKey:@"scesp_trgw"] : true;
+    g_set.trigSwap = [d boolForKey:@"scesp_trgs"];
     g_set.bhop = [d boolForKey:@"scesp_bhop"];
     g_set.bhopCustom = [d boolForKey:@"scesp_bhcus"];
     g_set.bhopStep = [d floatForKey:@"scesp_bhstep"];   if (g_set.bhopStep  < 0.1f) g_set.bhopStep  = 1.0f;
@@ -404,6 +432,7 @@ static void loadSettings() {
     if (g_selectedAimPart < 0 || g_selectedAimPart >= kAimPartCount) g_selectedAimPart = kAimHead;
     g_set.vm = [d boolForKey:@"scesp_vm"];
     g_set.silent = [d boolForKey:@"scesp_silent"];
+    g_set.allowHook = [d boolForKey:@"scesp_allowhook"];
     traceInit();
     g_hookUnsupported = [d boolForKey:@"scesp_hookunsup"];
     if ([d boolForKey:@"scesp_hookpending"]) {      // the last run installed the hook and never reached the "stable" mark
@@ -1770,6 +1799,246 @@ static void applyNoSpread(void *me, bool want, bool offline) {
     g_nsMsg = [NSString stringWithFormat:@"no spread: ON  %d params, %zu fields%s", g_nsParams, g_nsSlots.size(), g_nsObs ? " (some obscured, skipped)" : ""];
 }
 
+// ---- weapon tuner (instant reload, rapid fire) + trigger bot (v6.0) ----------------------------------------------
+// Offline bot matches only: every entry point below is gated by "other characters exist and ALL of them are bots" (same gate as no spread).
+//
+// Instant reload / rapid fire edit the live GunParameters objects (static dump, StandChillow 2.07; everything is looked up by NAME at runtime):
+//   floats  _reloadDuration _tacticalReloadDuration _roundInsertDuration _preReloadTime _magazineInsertTime _reloadStartOffset _roundInsertOffset
+//   int     _fireRate (plain)  and  _safeFireRate (CodeStage.AntiCheat ObscuredInt: hiddenValue ^ currentCryptoKey)
+// The game keeps both fire-rate copies and its getter (xse, non-trivial body) most likely decodes the obscured one, so both are scaled by the
+// same factor. The obscured layout is VALIDATED first: the decoded value must equal the plain _fireRate, otherwise that slot is skipped and the
+// status line says "obs mismatch". Reload times are multiplied, never set to 0 (animation speed may divide by them).
+// Assumption: _fireRate is rounds-per-minute (bigger = faster). If shooting gets slower, drag "Fire rate x" below 1.
+//
+// Trigger bot: when the crosshair line passes within "Trigger size" metres of a bot's body part points (optionally with a Physics.Raycast
+// wall check), it pulses the game's own touch ShootButton: the System.Action delegates stored in InteractableButton fields cqbn / cqbo
+// (dump +0x78 / +0x80), which TouchController subscribes to. Which of the two is "down" and which is "up" is a GUESS from field order:
+// the panel has "Swap press/release" for the case where nothing fires. Not run on a device by me.
+#define WPFMT(...) [NSString stringWithFormat:__VA_ARGS__]
+
+struct WpSlot { uint32_t owner; int off; uint8_t kind; uint8_t id; float origF; int origI; bool applied; };   // kind 0 reload float, 1 plain rate, 2 obscured rate
+static std::vector<WpSlot> g_wpSlots;
+static std::unordered_set<void *> g_wpSeen;
+static bool g_wpActive = false;
+static double g_wpLastScan = 0;
+static int g_wpParams = 0, g_wpObsBad = 0;
+static int g_obsKeyOff = -1, g_obsHidOff = -1, g_obsFakeOff = -1, g_obsFakeOnOff = -1;   // inside the struct, box header already removed
+static float g_wpRldOrig = 0, g_wpRldNew = 0;
+static int g_wpRateOrig = 0, g_wpRateNew = 0;
+static NSString *g_wpMsg = @"weapon: off";
+
+static bool obsRead(char *s, int &out) {
+    if (g_obsKeyOff < 0 || g_obsHidOff < 0) return false;
+    out = *(int *)(s + g_obsHidOff) ^ *(int *)(s + g_obsKeyOff);
+    return true;
+}
+static void obsWrite(char *s, int v) {
+    if (g_obsKeyOff < 0 || g_obsHidOff < 0) return;
+    *(int *)(s + g_obsHidOff) = v ^ *(int *)(s + g_obsKeyOff);
+    if (g_obsFakeOff >= 0 && g_obsFakeOnOff >= 0 && *(bool *)(s + g_obsFakeOnOff)) *(int *)(s + g_obsFakeOff) = v;   // keep the decoy copy in step
+}
+static int wpScaleRate(int orig, float m) {
+    if (orig <= 0) return orig;
+    int v = (int)lroundf((float)orig * m);
+    return v < 1 ? 1 : v;
+}
+static void wpAdd(void *owner, int off, uint8_t kind, uint8_t id, float f, int i) {
+    WpSlot s{}; s.owner = il2_gc_new(owner, 0); s.off = off; s.kind = kind; s.id = id; s.origF = f; s.origI = i;
+    g_wpSlots.push_back(s);
+}
+static void wpScanOne(void *gp) {
+    static const char *kRld[] = { "_reloadDuration", "_tacticalReloadDuration", "_roundInsertDuration", "_preReloadTime",
+                                  "_magazineInsertTime", "_reloadStartOffset", "_roundInsertOffset" };
+    const int kRldN = (int)(sizeof(kRld) / sizeof(kRld[0]));
+    int plainOff = -1, obsOff = -1;
+    for (void *k = il2_obj_class(gp); k; k = il2_class_parent(k)) {
+        void *it = nullptr, *f;
+        while ((f = il2_class_fields(k, &it))) {
+            if (il2_field_flags(f) & 0x10) continue;
+            const char *fn = il2_field_name(f);
+            void *ft = il2_field_type(f);
+            const char *tn = ft ? il2_type_name(ft) : nullptr;
+            if (!fn || !tn) continue;
+            int off = il2_field_offset(f);
+            for (int i = 0; i < kRldN; i++)
+                if (!strcmp(fn, kRld[i]) && !strcmp(tn, "System.Single")) wpAdd(gp, off, 0, (uint8_t)i, *(float *)((char *)gp + off), 0);
+            if (!strcmp(fn, "_fireRate") && !strcmp(tn, "System.Int32")) plainOff = off;
+            if (!strcmp(fn, "_safeFireRate") && strstr(tn, "ObscuredInt")) {
+                obsOff = off;
+                if (g_obsHidOff < 0) {                                      // struct layout by field name; offsets include the 0x10 box header
+                    void *rk = il2_class_from_type(ft);
+                    int a = rk ? fieldOffByName(rk, "currentCryptoKey") : -1, b = rk ? fieldOffByName(rk, "hiddenValue") : -1;
+                    int c = rk ? fieldOffByName(rk, "fakeValue") : -1, d = rk ? fieldOffByName(rk, "fakeValueActive") : -1;
+                    if (a >= 0 && b >= 0) { g_obsKeyOff = a - 16; g_obsHidOff = b - 16; g_obsFakeOff = c >= 0 ? c - 16 : -1; g_obsFakeOnOff = d >= 0 ? d - 16 : -1; }
+                    NSLog(@"[SCESP] weapon: ObscuredInt layout key@%d hidden@%d fake@%d fakeOn@%d (raw %d %d %d %d)", g_obsKeyOff, g_obsHidOff, g_obsFakeOff, g_obsFakeOnOff, a, b, c, d);
+                }
+            }
+        }
+    }
+    if (plainOff >= 0) {
+        int pf = *(int *)((char *)gp + plainOff);
+        wpAdd(gp, plainOff, 1, 0, 0.f, pf);
+        if (obsOff >= 0) {
+            int od = 0;
+            if (obsRead((char *)gp + obsOff, od) && od == pf) wpAdd(gp, obsOff, 2, 0, 0.f, od);
+            else { g_wpObsBad++; NSLog(@"[SCESP] weapon: ObscuredInt decodes to %d but plain _fireRate is %d, obscured copy left alone", od, pf); }
+        }
+    }
+}
+static void wpApply(bool wantRld, bool wantRpd) {
+    const float rm = g_set.reloadMult, pm = g_set.rapidMult;
+    for (auto &s : g_wpSlots) {
+        char *o = (char *)il2_gc_get(s.owner);
+        if (!o) continue;
+        char *a = o + s.off;
+        bool want = s.kind == 0 ? wantRld : wantRpd;
+        if (!want) {
+            if (s.applied) {                                                // toggle went off: put the game's value back, then leave it alone
+                if (s.kind == 0) *(float *)a = s.origF; else if (s.kind == 1) *(int *)a = s.origI; else obsWrite(a, s.origI);
+                s.applied = false;
+            }
+            continue;
+        }
+        if (s.kind == 0) {
+            float tgt = s.origF * rm;
+            if (*(float *)a != tgt) *(float *)a = tgt;
+            if (s.id == 0) { g_wpRldOrig = s.origF; g_wpRldNew = tgt; }
+        } else {
+            int tgt = wpScaleRate(s.origI, pm);
+            if (s.kind == 1) { if (*(int *)a != tgt) *(int *)a = tgt; g_wpRateOrig = s.origI; g_wpRateNew = tgt; }
+            else { int cur = 0; if (obsRead(a, cur) && cur != tgt) obsWrite(a, tgt); }
+        }
+        s.applied = true;
+    }
+}
+static void wpFree() {
+    for (auto &s : g_wpSlots) il2_gc_free(s.owner);
+    g_wpSlots.clear(); g_wpSeen.clear(); g_wpParams = 0; g_wpObsBad = 0;
+}
+// me = local PlayerController (or null), offline = every other character is a bot
+static void applyWeaponTuner(void *me, bool wantRld, bool wantRpd, bool offline) {
+    bool want = wantRld || wantRpd;
+    bool active = want && offline && me;
+    if (!active) {
+        if (g_wpActive) { wpApply(false, false); wpFree(); g_wpActive = false; NSLog(@"[SCESP] weapon: restored"); }
+        g_wpMsg = !want ? @"weapon: off" : @"weapon: waiting (offline match with bots only)";
+        return;
+    }
+    nsInit();
+    if (!k_nsGP || !il2_obj_class) { g_wpMsg = @"weapon: GunParameters class not found"; return; }
+    double now = CACurrentMediaTime();
+    if (!g_wpActive || now - g_wpLastScan > 2.0) {                          // weapons load lazily, look again every 2 s
+        g_wpLastScan = now;
+        std::vector<void *> gps; nsFindParams(gps);
+        size_t before = g_wpSlots.size();
+        for (void *gp : gps) if (g_wpSeen.insert(gp).second) { g_wpParams++; wpScanOne(gp); }
+        if (g_wpSlots.size() != before) NSLog(@"[SCESP] weapon: %d GunParameters, %zu slots", g_wpParams, g_wpSlots.size());
+        g_wpActive = true;
+    }
+    if (g_wpSlots.empty()) { g_wpMsg = WPFMT(@"weapon: 0 slots (%d params), retrying", g_wpParams); return; }
+    wpApply(wantRld, wantRpd);
+    NSString *rl = wantRld ? WPFMT(@"reload x%.2f (%.2fs->%.2fs)", g_set.reloadMult, g_wpRldOrig, g_wpRldNew) : @"reload off";
+    NSString *rp = wantRpd ? WPFMT(@"rate x%.2f (%d->%d)%s", g_set.rapidMult, g_wpRateOrig, g_wpRateNew, g_wpObsBad ? " obs mismatch" : (g_obsHidOff < 0 ? " plain only" : "")) : @"rate off";
+    g_wpMsg = WPFMT(@"weapon: ON %d params %zu slots | %@ | %@", g_wpParams, g_wpSlots.size(), rl, rp);
+}
+
+// ---- trigger bot ----
+static void *k_shootBtn, *k_actCls, *mi_actInv, *mi_ray;
+static int g_trgOffDown = -1, g_trgOffUp = -1;
+static bool g_trgTried = false, g_trgHeld = false;
+static uint32_t g_trgBtn = 0;                       // gchandle of the live ShootButton
+static double g_trgScan = 0;
+static int g_trgPulses = 0, g_trgWall = 0, g_trgFail = 0;
+static NSString *g_trgMsg = @"trigger: off";
+
+static void trgInit() {
+    if (g_trgTried) return;
+    g_trgTried = true;
+    loadVmApi();
+    void *game = gameImage();
+    if (game) k_shootBtn = il2_class_from_name(game, "Chillow.StandChillow.Controls", "ShootButton");
+    void *mscor = findImage("mscorlib.dll");
+    if (mscor) { k_actCls = il2_class_from_name(mscor, "System", "Action"); if (k_actCls) mi_actInv = il2_get_method(k_actCls, "Invoke", 0); }
+    if (k_shootBtn) {                                // InteractableButton: cqbn @+0x78, cqbo @+0x80, cqbp @+0x88 (System.Action)
+        g_trgOffDown = fieldOffByName(k_shootBtn, "cqbn"); if (g_trgOffDown < 0) g_trgOffDown = 0x78;
+        g_trgOffUp   = fieldOffByName(k_shootBtn, "cqbo"); if (g_trgOffUp   < 0) g_trgOffUp   = 0x80;
+    }
+    void *phys = findImage("UnityEngine.PhysicsModule.dll");
+    void *kp = phys ? il2_class_from_name(phys, "UnityEngine", "Physics") : nullptr;
+    void *it = nullptr, *m;                          // Physics.Raycast(Vector3, Vector3, out RaycastHit, float, int, QueryTriggerInteraction)
+    while (kp && (m = il2_class_methods(kp, &it))) {
+        if (strcmp(il2_method_name(m), "Raycast") != 0 || il2_method_pcount(m) != 6) continue;
+        const char *t0 = il2_type_name(il2_method_param(m, 0)), *t2 = il2_type_name(il2_method_param(m, 2));
+        if (t0 && t2 && !strcmp(t0, "UnityEngine.Vector3") && strstr(t2, "RaycastHit")) { mi_ray = m; break; }
+    }
+    NSLog(@"[SCESP] trigger: ShootButton=%p Action.Invoke=%p down@0x%X up@0x%X Physics.Raycast=%p", k_shootBtn, mi_actInv, g_trgOffDown, g_trgOffUp, mi_ray);
+}
+// true = nothing solid between the camera and the point (or we cannot tell, then never block)
+static bool trgLineClear(V3 from, V3 to) {
+    if (!mi_ray) return true;
+    V3 d = { to.x - from.x, to.y - from.y, to.z - from.z };
+    float len = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (len < 0.3f) return true;
+    V3 dir = { d.x / len, d.y / len, d.z / len };
+    alignas(8) unsigned char hit[64] = {};           // RaycastHit: point 0, normal 12, faceID 24, distance 28
+    float maxD = len + 0.5f; int mask = -5, qti = 1; // Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore
+    void *args[6] = { &from, &dir, hit, &maxD, &mask, &qti };
+    void *exc = nullptr;
+    void *r = il2_invoke(mi_ray, nullptr, args, &exc);
+    if (exc || !r) return true;
+    if (!*(bool *)((char *)r + 16)) return true;     // hit nothing
+    return *(float *)(hit + 28) >= len - 1.0f;       // first hit is the bot itself (within about its body radius) or something behind it
+}
+static void trgPress(bool down) {
+    void *btn = g_trgBtn ? il2_gc_get(g_trgBtn) : nullptr;
+    if (!btn || !mi_actInv) { g_trgFail++; return; }
+    int off = (down != g_set.trigSwap) ? g_trgOffDown : g_trgOffUp;
+    void *dg = *(void **)((char *)btn + off);
+    if (!plausibleObj(dg)) { g_trgFail++; return; }  // nobody subscribed to that event
+    void *exc = nullptr;
+    il2_invoke(mi_actInv, dg, nullptr, &exc);
+    if (exc) g_trgFail++; else if (down) g_trgPulses++;
+}
+// cam / fwd = camera position and unit view direction, tg = live bot targets of this tick
+static void applyTrigger(void *me, V3 cam, V3 fwd, const std::vector<AimTg> &tg, bool offline) {
+    if (!g_set.trig || !offline || !me) {
+        if (g_trgHeld) { trgPress(false); g_trgHeld = false; }
+        g_trgMsg = !g_set.trig ? @"trigger: off" : @"trigger: waiting (offline match with bots only)";
+        return;
+    }
+    trgInit();
+    if (!k_shootBtn || !mi_actInv) { g_trgMsg = @"trigger: ShootButton / System.Action not found"; return; }
+    double now = CACurrentMediaTime();
+    if (!g_trgBtn || now - g_trgScan > 2.0) {        // the button lives as long as the HUD: find it again every 2 s
+        g_trgScan = now;
+        std::vector<void *> v; findObjs(k_shootBtn, v, 4);
+        void *cur = g_trgBtn ? il2_gc_get(g_trgBtn) : nullptr;
+        if (!v.empty() && v[0] != cur) { if (g_trgBtn) il2_gc_free(g_trgBtn); g_trgBtn = il2_gc_new(v[0], 0); }
+    }
+    const float r2 = g_set.trigRad * g_set.trigRad;
+    bool onT = false, blocked = false;
+    for (auto &t : tg) {
+        V3 pts[kAimPartCount + 1]; int n = 0;
+        pts[n++] = t.pos;
+        for (int q = 0; q < kAimPartCount; q++) if (t.partCount[q] > 0) pts[n++] = t.partPos[q];
+        for (int i = 0; i < n && !onT; i++) {
+            V3 d = { pts[i].x - cam.x, pts[i].y - cam.y, pts[i].z - cam.z };
+            float along = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+            if (along < 0.5f) continue;                                     // behind us
+            float px = d.x - fwd.x * along, py = d.y - fwd.y * along, pz = d.z - fwd.z * along;
+            if (px * px + py * py + pz * pz > r2) continue;                 // crosshair line misses this point by more than the trigger size
+            if (g_set.trigWall && !trgLineClear(cam, pts[i])) { blocked = true; g_trgWall++; continue; }
+            onT = true;
+        }
+        if (onT) break;
+    }
+    if (onT) {                                       // one press + one release per two ticks, so semi-auto guns fire on every press
+        trgPress(!g_trgHeld); g_trgHeld = !g_trgHeld;
+    } else if (g_trgHeld) { trgPress(false); g_trgHeld = false; }
+    NSString *st = onT ? @"on target" : (blocked ? @"behind a wall" : @"-");
+    g_trgMsg = WPFMT(@"trigger: ON btn %s | %@ | pulses %d, no-handler %d, wall %d", g_trgBtn ? "ok" : "none", st, g_trgPulses, g_trgFail, g_trgWall);
+}
+
 // ---- stretched resolution ----------------------------------------------------------------------------------------
 static void *mi_setres = nullptr;
 static bool g_stTried = false, g_stOn = false;
@@ -2837,7 +3106,7 @@ static SCNNode *buildAgentModel() {
     UILabel *_lwLabel, *_hdLabel, *_fovLabel, *_spdLabel, *_aimInfo, *_silFovLabel, *_silInfo, *_tabTitle;
     UILabel *_bhStepLabel, *_bhMaxLabel, *_bhRstLabel, *_bhopInfo;
     NSMutableArray *_vmLabels;
-    UILabel *_vmInfo, *_stInfo, *_stAspLabel;
+    UILabel *_vmInfo, *_stInfo, *_stAspLabel, *_rldLabel, *_rpdLabel, *_trgLabel, *_wpInfo;
     CAShapeLayer *_fovRing;
     NSMutableArray *_pages, *_tabs, *_swatches, *_dmgLabels;
     NLColorPicker *_picker;
@@ -2964,6 +3233,7 @@ static SCNNode *buildAgentModel() {
         CGFloat silY = fmax(nlMaxY(a.v.frame), nlMaxY(b.v.frame)) + 8;
         NLCard sc = nlCard(pg, @"Silent aim", 0, silY, PW);
         nlToggle(sc, @"Enabled (bots only)", 41, g_set.silent, self, @selector(swChanged:));
+        nlToggle(sc, @"Allow code hook (JB/TrollStore only)", 43, g_set.allowHook, self, @selector(swChanged:));
         _silFovLabel = nlSlider(sc, @"Silent FOV", 42, 1, 45, g_set.silentFov, self, @selector(slChanged:));
         _silInfo = nlInfo(sc, 96, 9);
         nlEnd(sc);
@@ -3097,7 +3367,19 @@ static SCNNode *buildAgentModel() {
         _stAspLabel = nlSlider(sr, @"Aspect (w/h)", 39, 1.0, 2.2, g_set.stretchAspect, self, @selector(slChanged:));
         _stInfo = nlInfo(sr, 34, 8);
         nlEnd(sr);
-        NLCard st = nlCard(pg, @"Status", 0, fmax(fmax(nlMaxY(vm.v.frame), nlMaxY(sr.v.frame)), fmax(nlMaxY(a.v.frame), nlMaxY(mv.v.frame))) + 8, PW);
+        CGFloat wpY = fmax(fmax(nlMaxY(vm.v.frame), nlMaxY(sr.v.frame)), fmax(nlMaxY(a.v.frame), nlMaxY(mv.v.frame))) + 8;
+        NLCard wp = nlCard(pg, @"Weapon (offline bots only)", 0, wpY, PW);
+        nlToggle(wp, @"Instant reload", 60, g_set.reload, self, @selector(swChanged:));
+        _rldLabel = nlSlider(wp, @"Reload time x", 61, 0.02, 1.0, g_set.reloadMult, self, @selector(slChanged:));
+        nlToggle(wp, @"Rapid fire", 62, g_set.rapid, self, @selector(swChanged:));
+        _rpdLabel = nlSlider(wp, @"Fire rate x", 63, 0.25, 4.0, g_set.rapidMult, self, @selector(slChanged:));
+        nlToggle(wp, @"Trigger bot", 64, g_set.trig, self, @selector(swChanged:));
+        _trgLabel = nlSlider(wp, @"Trigger size (m)", 65, 0.05, 0.5, g_set.trigRad, self, @selector(slChanged:));
+        nlToggle(wp, @"Wall check", 66, g_set.trigWall, self, @selector(swChanged:));
+        nlToggle(wp, @"Swap press/release", 67, g_set.trigSwap, self, @selector(swChanged:));
+        _wpInfo = nlInfo(wp, 60, 8);
+        nlEnd(wp);
+        NLCard st = nlCard(pg, @"Status", 0, nlMaxY(wp.v.frame) + 8, PW);
         _status = nlInfo(st, 84, 8.5);
         _status.textColor = nlRGB(150, 165, 190);
         nlEnd(st);
@@ -3219,6 +3501,9 @@ static SCNNode *buildAgentModel() {
         ((UILabel *)_vmLabels[i]).text = t;
     }
     _stAspLabel.text = [NSString stringWithFormat:@"%.2f", g_set.stretchAspect];
+    _rldLabel.text = [NSString stringWithFormat:@"x%.2f", g_set.reloadMult];
+    _rpdLabel.text = [NSString stringWithFormat:@"x%.2f", g_set.rapidMult];
+    _trgLabel.text = [NSString stringWithFormat:@"%.2f m", g_set.trigRad];
 }
 
 - (void)swChanged:(NLToggle *)s {
@@ -3244,13 +3529,19 @@ static SCNNode *buildAgentModel() {
         case 25: g_set.vm = s.on; g_vmForce = true; break;
         case 26: g_set.stretch = s.on; g_stTries = 0; break;
         case 40: g_set.nospread = s.on; break;
+        case 60: g_set.reload = s.on; break;
+        case 62: g_set.rapid = s.on; break;
+        case 64: g_set.trig = s.on; break;
+        case 66: g_set.trigWall = s.on; break;
+        case 67: g_set.trigSwap = s.on; break;
+        case 43: g_set.allowHook = s.on; if (s.on && g_hookUnsupported) { g_hookUnsupported = false; g_silentHookTried = false; [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"scesp_hookunsup"]; } break;
         case 41: g_set.silent = s.on; if (s.on) { g_hookCrashed = false; if (g_hookUnsupported) { g_hookUnsupported = false; g_silentHookTried = false; [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"scesp_hookunsup"]; } } break;
     }
     g_dirty = true; saveSettings();
 }
 - (void)segChanged:(UISegmentedControl *)s { g_set.color = (int)s.selectedSegmentIndex; g_dirty = true; saveSettings(); }
 - (void)slChanged:(UISlider *)s {
-    if (s.tag == 10) g_set.lw = s.value; else if (s.tag == 13) g_set.fov = s.value; else if (s.tag == 14) g_set.aimSpeed = s.value; else if (s.tag == 42) g_set.silentFov = s.value; else if (s.tag == 21) g_set.bhopStep = s.value; else if (s.tag == 22) g_set.bhopMax = s.value; else if (s.tag == 23) g_set.bhopReset = s.value; else if (s.tag >= 30 && s.tag <= 38) { g_set.vmv[s.tag - 30] = s.value; g_vmForce = true; } else if (s.tag == 39) { g_set.stretchAspect = s.value; g_stTries = 0; } else g_set.head = s.value;
+    if (s.tag == 10) g_set.lw = s.value; else if (s.tag == 13) g_set.fov = s.value; else if (s.tag == 14) g_set.aimSpeed = s.value; else if (s.tag == 42) g_set.silentFov = s.value; else if (s.tag == 21) g_set.bhopStep = s.value; else if (s.tag == 22) g_set.bhopMax = s.value; else if (s.tag == 23) g_set.bhopReset = s.value; else if (s.tag >= 30 && s.tag <= 38) { g_set.vmv[s.tag - 30] = s.value; g_vmForce = true; } else if (s.tag == 39) { g_set.stretchAspect = s.value; g_stTries = 0; } else if (s.tag == 61) g_set.reloadMult = s.value; else if (s.tag == 63) g_set.rapidMult = s.value; else if (s.tag == 65) g_set.trigRad = s.value; else g_set.head = s.value;
     [self refreshLabels]; saveSettings();
 }
 static BOOL g_panelClosing = NO;
@@ -3408,8 +3699,8 @@ static BOOL g_panelClosing = NO;
     bool scanNow = false;
     void *diagR = nullptr;
 
-    if (g_set.on || silentWanted()) {
-        if (now - _lastScan > 1.0) { rescan(g_set.skel || g_set.chams || g_set.box || g_set.aim || silentWanted()); scanNow = true; _lastScan = now; }
+    if (g_set.on || silentWanted() || g_set.trig || g_set.reload || g_set.rapid) {
+        if (now - _lastScan > 1.0) { rescan(g_set.skel || g_set.chams || g_set.box || g_set.aim || silentWanted() || g_set.trig); scanNow = true; _lastScan = now; }
         @try {
             void *cam = d_cam_main(mi_cam_main);
             int sw = d_sw(mi_sw), sh = d_sh(mi_sh);
@@ -3445,8 +3736,9 @@ static BOOL g_panelClosing = NO;
                     int others = 0; bool allBots = true;
                     for (auto &p : ps) { if (p.self) continue; others++; if (!isBotObj(p.obj)) allBots = false; }
                     applyNoSpread(meObj, g_set.nospread, others > 0 && allBots);
+                    applyWeaponTuner(meObj, g_set.reload, g_set.rapid, others > 0 && allBots);
                     g_silentOffline = others > 0 && allBots;
-                    if (silentWanted() && !g_silentHookTried && meObj && g_silentOffline) installSilentHook();   // never in lobby / team select / loading
+                    if (silentWanted() && g_set.allowHook && !g_silentHookTried && meObj && g_silentOffline) installSilentHook();   // never in lobby / team select / loading
                     if (g_hookInstallT > 0 && now - g_hookInstallT > 20.0) {   // survived 20 s -> not a crash-on-install
                         g_hookInstallT = 0; [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"scesp_hookpending"];
                     }
@@ -3676,6 +3968,7 @@ static BOOL g_panelClosing = NO;
                         }
                         g_silentFresh = true;
                     }
+                    applyTrigger(meObj, camPos, f, tg, g_silentOffline);
                     if (g_learn) {
                         learnStep(meObj, aimObj, curYaw, curPit);
                         if (now - g_learnT0 > 6.0) learnFinish();
@@ -3828,6 +4121,7 @@ static BOOL g_panelClosing = NO;
         _vmInfo.text = g_vmMsg;
         _stInfo.text = g_stMsg;
         _vmInfo.text = [g_vmMsg stringByAppendingFormat:@"\n%@", g_nsMsg];
+        _wpInfo.text = [NSString stringWithFormat:@"%@\n%@", g_wpMsg, g_trgMsg];
         NSMutableString *cs = [NSMutableString string];
         for (int i = 0; i < kN; i++) [cs appendFormat:@"%s%zu", i ? "/" : "", g_counts[i]];
         NSString *sh = g_chamShaderUsed ? [NSString stringWithUTF8String:g_chamShaderUsed] : (g_chamFailed ? @"no shader" : @"-");
@@ -3841,7 +4135,7 @@ static BOOL g_panelClosing = NO;
                                       : diagRenderer(diagR));
             _status.text = [_status.text stringByAppendingFormat:@"\n%@\n%@", l3, mi_hp ? (mi_armor ? @"hp: ode() | armor: odf()/odg()" : @"hp: PlayerController.ode() | armor: n/a") : g_hpMsg];
             _aimInfo.text = l3;
-            _silInfo.text = [NSString stringWithFormat:@"%@\n%@ | targets %zu\nshots seen %d, redirected %d", g_hookCrashed ? @"silent: switched off, last run crashed after hook install (toggle to retry)" : g_silentHookMsg,
+            _silInfo.text = [NSString stringWithFormat:@"%@\n%@ | targets %zu\nshots seen %d, redirected %d", g_hookCrashed ? @"silent: switched off, last run crashed after hook install (toggle to retry)" : (!g_set.allowHook ? @"TEST MODE: code hook is off, only the target scan runs (no patching)" : g_silentHookMsg),
                              g_silentOffline ? @"bots-only match: OK" : @"waiting: needs a match with only bots", g_silentTargets.size(), g_silSeen, g_silApplied];
             if (g_prevTrace.length) _silInfo.text = [_silInfo.text stringByAppendingFormat:@"\nlast run trace:\n%@", g_prevTrace];
         } @catch (...) {}
