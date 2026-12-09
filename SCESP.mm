@@ -54,6 +54,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "dobby.h"
+#include <atomic>
 // ---- SilentAimCore (inlined, no separate header needed) ----
 
 #include <algorithm>
@@ -146,13 +147,14 @@ struct ShotSolution {
 
 // Возвращает true, если найден допустимый противник.
 // Функция не меняет углы камеры: она только рассчитывает направление конкретного выстрела.
-inline bool BuildSilentShot(
+inline bool BuildSilentShotN(
     const ShotContext& shot,
-    const std::vector<Target>& targets,
+    const Target* targets,
+    std::size_t count,
     const Settings& settings,
     ShotSolution& out) noexcept {
 
-    if (!settings.enabled || !shot.active || targets.empty()) {
+    if (!settings.enabled || !shot.active || !targets || count == 0) {
         return false;
     }
 
@@ -176,7 +178,7 @@ inline bool BuildSilentShot(
     float bestDistance = std::numeric_limits<float>::infinity();
     ShotSolution best{};
 
-    for (std::size_t i = 0; i < targets.size(); ++i) {
+    for (std::size_t i = 0; i < count; ++i) {
         const Target& target = targets[i];
         if (!target.alive || !target.enemy ||
             (settings.requireVisible && !target.visible) ||
@@ -232,6 +234,14 @@ inline bool BuildSilentShot(
 
     out = best;
     return true;
+}
+
+inline bool BuildSilentShot(
+    const ShotContext& shot,
+    const std::vector<Target>& targets,
+    const Settings& settings,
+    ShotSolution& out) noexcept {
+    return BuildSilentShotN(shot, targets.data(), targets.size(), settings, out);
 }
 
 } // namespace silent_aim
@@ -314,6 +324,7 @@ struct Settings {
 static Settings g_set;
 static bool g_hookCrashed = false;        // previous launch died after the silent hook was installed -> silent is switched off
 static double g_hookInstallT = 0;
+static double g_silStableSince = 0;       // when "me + only bots" first held continuously; the hook is installed only after it has been stable for a few seconds
 static bool g_hookUnsupported = false;    // DobbyHook returned an error on this device/launch method: do not try again until the toggle is flipped
 static inline bool silentWanted() { return g_set.silent && !g_hookUnsupported; }
 // Breadcrumbs written + fsync'ed immediately, so they survive a crash. The previous run's tail is shown on the Silent aim card.
@@ -1184,20 +1195,24 @@ static silent_aim::Vec3 g_silentCam{}, g_silentFwd{};
 static bool g_silentOffline = false;     // set by the tick: other characters exist and all are bots
 static bool g_silentFresh = false;
 static void *g_silentLastId = nullptr;
+// Snapshot for the fire hook. The hook must NOT touch g_silentTargets (a std::vector that the tick clears / reallocates every frame):
+// that was a data race and could read freed memory the moment the first shot happened. The tick publishes into the idle buffer, then flips the index.
+struct SilSnap { int n; silent_aim::Vec3 cam, fwd; silent_aim::Target t[24]; };
+static SilSnap g_silBuf[2];
+static std::atomic<int> g_silIdx{0};
+static std::atomic<bool> g_silReady{false};
 
 static inline silent_aim::Vec3 toSA(V3 v) { return { v.x, v.y, v.z }; }
 
 // direction: the shot direction the game is about to use (in/out).  shotOrigin: real muzzle / trace start.
 // aimKeyDown: pass true if the shot is always allowed to be redirected (the toggle itself is the gate).
 static bool silentAimApply(V3 shotOriginIn, V3 &directionInOut, bool aimKeyDown) {
-    if (!g_set.silent || !g_silentOffline || !g_silentFresh || g_silentTargets.empty()) return false;
+    if (!g_set.silent || !g_silentOffline || !g_silReady.load(std::memory_order_acquire)) return false;
+    const SilSnap &s = g_silBuf[g_silIdx.load(std::memory_order_acquire)];
+    int n = s.n;
+    if (n <= 0 || n > 24) return false;
 
-    silent_aim::ShotContext ctx{
-        g_silentCam,                 // cameraOrigin
-        toSA(shotOriginIn),          // shotOrigin
-        g_silentFwd,                 // viewForward
-        aimKeyDown                   // active
-    };
+    silent_aim::ShotContext ctx{ s.cam, toSA(shotOriginIn), s.fwd, aimKeyDown };
     silent_aim::Settings settings;
     settings.enabled = true;
     settings.requireVisible = false; // the snapshot has no line-of-sight data
@@ -1205,7 +1220,7 @@ static bool silentAimApply(V3 shotOriginIn, V3 &directionInOut, bool aimKeyDown)
     settings.maxDistance = 0.0f;
 
     silent_aim::ShotSolution solution;
-    if (silent_aim::BuildSilentShot(ctx, g_silentTargets, settings, solution)) {
+    if (silent_aim::BuildSilentShotN(ctx, s.t, (size_t)n, settings, solution)) {
         directionInOut = { solution.direction.x, solution.direction.y, solution.direction.z };
         g_silentLastId = (void *)solution.entity;
         return true;
@@ -1224,25 +1239,37 @@ static bool g_silentHookTried = false, g_silentHookOk = false;
 static NSString *g_silentHookMsg = @"silent hook: not installed";
 static inline float v3len(V3 v) { return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z); }
 static inline float v3dist(V3 a, silent_aim::Vec3 b) { float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z; return sqrtf(dx * dx + dy * dy + dz * dz); }
+// Fire path = no Objective-C, no NSString, no file I/O, no @try (none of that can save a native crash anyway). Only POD work.
+struct HookRec { int idx; V3 a, b; };
+static HookRec g_hookRec[12];
+static std::atomic<int> g_hookRecN{0};
 static void *hook_xqp(void *self, int idx, V3 a, V3 b, void *mi) {
-    @try {
-        if (g_hookLog < 12) { trace([NSString stringWithFormat:@"hook call %d offline=%d targets=%zu", g_hookLog, (int)g_silentOffline, g_silentTargets.size()]); }
-        if (g_hookLog < 12) {     // first shots: print the arguments so the origin/direction guess can be checked
-            g_hookLog++;
-            NSLog(@"[SCESP] xqp idx=%d a=(%.2f %.2f %.2f) |a|=%.2f b=(%.2f %.2f %.2f) |b|=%.2f cam=(%.2f %.2f %.2f)",
-                  idx, a.x, a.y, a.z, v3len(a), b.x, b.y, b.z, v3len(b), g_silentCam.x, g_silentCam.y, g_silentCam.z);
-        }
-        if (g_set.silent) g_silSeen++;
-        if (g_set.silent && g_silentOffline) {
+    int rn = g_hookRecN.load(std::memory_order_relaxed);
+    if (rn < 12) { g_hookRec[rn] = { idx, a, b }; g_hookRecN.store(rn + 1, std::memory_order_release); }
+    if (g_set.silent) g_silSeen++;
+    if (self && g_set.silent && g_silentOffline && g_silReady.load(std::memory_order_acquire)) {
+        silent_aim::Vec3 cam = g_silBuf[g_silIdx.load(std::memory_order_acquire)].cam;
+        bool fin = isfinite(a.x) && isfinite(a.y) && isfinite(a.z) && isfinite(b.x) && isfinite(b.y) && isfinite(b.z);
+        if (fin) {
             bool bIsDir = fabsf(v3len(b) - 1.0f) < 0.02f, aIsDir = fabsf(v3len(a) - 1.0f) < 0.02f;
-            if (bIsDir && !aIsDir && v3dist(a, g_silentCam) < 2.5f) {
+            if (bIsDir && !aIsDir && v3dist(a, cam) < 2.5f) {
                 V3 d = b; if (silentAimApply(a, d, true)) { b = d; g_silApplied++; }
-            } else if (aIsDir && !bIsDir && v3dist(b, g_silentCam) < 2.5f) {
+            } else if (aIsDir && !bIsDir && v3dist(b, cam) < 2.5f) {
                 V3 d = a; if (silentAimApply(b, d, true)) { a = d; g_silApplied++; }
             }
         }
-    } @catch (...) {}
+    }
     return orig_xqp(self, idx, a, b, mi);
+}
+// Called from the tick (main thread): writes the first hook calls to the breadcrumb file, outside the fire path.
+static void flushHookLog() {
+    static int done = 0;
+    int n = g_hookRecN.load(std::memory_order_acquire);
+    while (done < n) {
+        HookRec r = g_hookRec[done];
+        trace([NSString stringWithFormat:@"hook call %d idx=%d a=(%.2f %.2f %.2f) |a|=%.2f b=(%.2f %.2f %.2f) |b|=%.2f", done, r.idx, r.a.x, r.a.y, r.a.z, v3len(r.a), r.b.x, r.b.y, r.b.z, v3len(r.b)]);
+        done++;
+    }
 }
 static void installSilentHook() {
     if (g_silentHookTried || !g_ready) return;
@@ -3738,7 +3765,10 @@ static BOOL g_panelClosing = NO;
                     applyNoSpread(meObj, g_set.nospread, others > 0 && allBots);
                     applyWeaponTuner(meObj, g_set.reload, g_set.rapid, others > 0 && allBots);
                     g_silentOffline = others > 0 && allBots;
-                    if (silentWanted() && g_set.allowHook && !g_silentHookTried && meObj && g_silentOffline) installSilentHook();   // never in lobby / team select / loading
+                    if (!(meObj && g_silentOffline)) g_silStableSince = 0; else if (g_silStableSince == 0) g_silStableSince = now;
+                    // never at match load: only after "me + only bots" has held continuously for 4 s (scene, gun objects and JIT-less code pages are settled)
+                    if (silentWanted() && g_set.allowHook && !g_silentHookTried && g_silStableSince > 0 && now - g_silStableSince > 4.0) installSilentHook();
+                    flushHookLog();
                     if (g_hookInstallT > 0 && now - g_hookInstallT > 20.0) {   // survived 20 s -> not a crash-on-install
                         g_hookInstallT = 0; [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"scesp_hookpending"];
                     }
@@ -3965,6 +3995,15 @@ static BOOL g_panelClosing = NO;
                                 st.alive = true; st.enemy = true; st.visible = true;   // tg already holds live enemies only
                                 g_silentTargets.push_back(st);
                             }
+                        }
+                        {   // publish for the fire hook (double buffer, see SilSnap)
+                            int w = 1 - g_silIdx.load(std::memory_order_relaxed);
+                            SilSnap &sn = g_silBuf[w];
+                            sn.cam = g_silentCam; sn.fwd = g_silentFwd;
+                            sn.n = (int)std::min<size_t>(g_silentTargets.size(), 24);
+                            for (int i = 0; i < sn.n; i++) sn.t[i] = g_silentTargets[i];
+                            g_silIdx.store(w, std::memory_order_release);
+                            g_silReady.store(true, std::memory_order_release);
                         }
                         g_silentFresh = true;
                     }
